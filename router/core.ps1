@@ -19,15 +19,26 @@ function Get-InterfaceByAddress {
     throw "No interface has IPv4 address $Address."
 }
 
-$emergencyInterface = Get-InterfaceByAddress $env:EMERGENCY_ROUTER_ADDRESS
-$corpInterface = Get-InterfaceByAddress $env:CORP_ROUTER_ADDRESS
-if ($emergencyInterface -eq $corpInterface) {
+$networkAddresses = @{
+    emergency = $env:EMERGENCY_ROUTER_ADDRESS
+    corp = $env:CORP_ROUTER_ADDRESS
+}
+
+$networkInterfaces = @{}
+foreach ($networkName in $networkAddresses.Keys) {
+    $networkInterfaces[$networkName] = Get-InterfaceByAddress $networkAddresses[$networkName]
+    & ip link set dev $networkInterfaces[$networkName] up
+}
+if ($networkInterfaces.emergency -eq $networkInterfaces.corp) {
     throw 'Emergency and corp addresses must be assigned to different interfaces.'
 }
 
-& ip link set dev $emergencyInterface up
-& ip link set dev $corpInterface up
-& ip route replace default via $env:EMERGENCY_GATEWAY dev $emergencyInterface
+$defaultInterface = $env:ROUTER_DEFAULT_INTERFACE
+if (-not $networkInterfaces.ContainsKey($defaultInterface)) {
+    throw "Unknown routing.defaultInterface '$defaultInterface'."
+}
+& ip -4 route flush default
+& ip -4 route replace default via $env:ROUTER_DEFAULT_GATEWAY dev $networkInterfaces[$defaultInterface]
 
 $nftTables = & nft list tables
 if ($nftTables -match '(?m)^table ip homerouter$') {
@@ -39,11 +50,27 @@ if ($nftTables -match '(?m)^table ip homerouter_nat$') {
 
 & nft add table ip homerouter
 & nft add chain ip homerouter forward '{ type filter hook forward priority filter; policy drop; }'
-& nft add rule ip homerouter forward iifname $corpInterface oifname $emergencyInterface accept
-& nft add rule ip homerouter forward iifname $emergencyInterface oifname $corpInterface ct state established,related accept
+foreach ($forwardRule in @($env:ROUTER_FORWARD_RULES -split ',' | Where-Object { $_ })) {
+    $interfaces = $forwardRule.Split(':')
+    if ($interfaces.Count -ne 2 -or
+        -not $networkInterfaces.ContainsKey($interfaces[0]) -or
+        -not $networkInterfaces.ContainsKey($interfaces[1]) -or
+        $interfaces[0] -eq $interfaces[1]) {
+        throw "Invalid forwarding rule '$forwardRule'."
+    }
+    $incomingInterface = $networkInterfaces[$interfaces[0]]
+    $outgoingInterface = $networkInterfaces[$interfaces[1]]
+    & nft add rule ip homerouter forward iifname $incomingInterface oifname $outgoingInterface accept
+    & nft add rule ip homerouter forward iifname $outgoingInterface oifname $incomingInterface ct state established,related accept
+}
 & nft add table ip homerouter_nat
 & nft add chain ip homerouter_nat postrouting '{ type nat hook postrouting priority srcnat; }'
-& nft add rule ip homerouter_nat postrouting oifname $emergencyInterface masquerade
+foreach ($networkName in @($env:ROUTER_MASQUERADE_INTERFACES -split ',' | Where-Object { $_ })) {
+    if (-not $networkInterfaces.ContainsKey($networkName)) {
+        throw "Unknown masquerade interface '$networkName'."
+    }
+    & nft add rule ip homerouter_nat postrouting oifname $networkInterfaces[$networkName] masquerade
+}
 
 $namespace = (& readlink /proc/self/ns/net).Trim()
 Write-Output "Core routing namespace started: $namespace"

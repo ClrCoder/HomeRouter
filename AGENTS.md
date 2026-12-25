@@ -7,6 +7,14 @@
 - Use PowerShell for project scripts and orchestration.
 - Keep packet forwarding in the Linux kernel; use namespaces and netfilter for routing.
 - Use rootful, daemonless Podman and systemd for service lifecycle and boot.
+- Treat the root `router-config.yaml` as the declarative source of desired
+  router state, similar to Netplan. `router-config.example.yaml` is the
+  editable starter template; installation takes no router settings as
+  PowerShell parameters.
+- Keep generated Compose environment data under `/opt/homerouter/router/.env`;
+  do not treat it as user configuration. Repeated installer runs must be
+  idempotent: unchanged inputs must not restart the router, while changed
+  config or deployment files must be reconciled.
 - Systemd should boot a Podman Compose project whose main router container
   establishes the core routing namespace.
 - The core routing namespace is the main router container's own isolated Podman
@@ -39,7 +47,8 @@
   router configuration, and connectivity-test work in this repository; the
   vm-console session owns only console-managed VM tooling and base images.
 - Production installation starts from a clone of this repository on the router
-  VM, where users customize and run the PowerShell installer. Do not make a
+  VM, where users copy `router-config.example.yaml` to `router-config.yaml`,
+  customize the YAML, and run `sudo pwsh ./install.ps1`. Do not make a
   host-side checkout or 9p mount a production prerequisite.
 - The router test guest should include PowerShell 7 for running HomeRouter
   scripts. A read-only 9p share of this checkout is an optional development
@@ -49,8 +58,9 @@
 - The router test runner accepts `-NatMac` (default `52:54:00:12:34:56`) and
   `-NetworkConfig /absolute/path/to/config.json`. Keep HomeRouter's test network
   config in this repo at `vm/router-network.json`; it adds the isolated corp NIC
-  (`52:54:00:12:34:11`). The optional read-only 9p share is mounted at
-  `/mnt/homerouter` with tag `workspace` and rejects writes.
+  (`52:54:00:12:34:11`). This JSON is only VM harness configuration; router
+  settings remain in the single HomeRouter YAML. The optional read-only 9p
+  share is mounted at `/mnt/homerouter` with tag `workspace` and rejects writes.
 - For full QEMU snapshots, launch with `-FullSnapshots`. Before `savevm`, sync
   and unmount the 9p share, then enter the QEMU monitor with Ctrl+A, C. Restore
   using the same VM options plus `-FullSnapshots -LoadSnapshot <name>`. The

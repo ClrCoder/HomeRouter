@@ -1,0 +1,20 @@
+# Copy to router-config.yaml and replace the MAC addresses for this router.
+interfaces:
+  emergency:
+    macAddress: "00:00:00:00:00:01"
+    subnet: "10.0.2.0/24"
+    address: "10.0.2.100"
+    gateway: "10.0.2.2"
+  corp:
+    macAddress: "00:00:00:00:00:02"
+    subnet: "192.168.56.0/24"
+    address: "192.168.56.1"
+    testClientAddress: "192.168.56.2"
+
+routing:
+  defaultInterface: emergency
+  forward:
+    - from: corp
+      to: emergency
+  masquerade:
+    - emergency

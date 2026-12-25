@@ -16,32 +16,30 @@ and masquerade policy. An optional BusyBox client container joins the corp
 macvlan network to test that traffic reaches the internet through the router.
 This avoids needing a second VM.
 
-The default Emergency IP settings assume QEMU's default user-mode network:
-`10.0.2.0/24`, gateway `10.0.2.2`, and router address `10.0.2.100`. The corp
-test subnet defaults to `192.168.56.0/24`. Override these settings when invoking
-the installer if the VM network differs.
+The repository includes a sample router configuration. Copy it to
+`router-config.yaml`, then set the interface MAC addresses, subnet addressing,
+default route, forwarding, and masquerade policy for the target router.
 
 ## Install and test
 
 The router VM requires PowerShell 7, systemd, and `apt-get`; the installer adds
 Podman, its Compose provider, and `iproute2` when needed.
 
-Clone and customize this repository on the router VM. Identify the Emergency
-and corp NIC MAC addresses, then run the installer as root. The installer
-resolves MAC addresses to the current guest interface names rather than
-assuming PCI-based names:
+Clone this repository on the router VM, copy the sample config, customize it,
+and run the installer as root:
 
 ```powershell
-sudo pwsh ./install.ps1 -EmergencyMacAddress '<emergency-mac>' -CorpMacAddress 52:54:00:12:34:11
+Copy-Item ./router-config.example.yaml ./router-config.yaml
+# Edit router-config.yaml for the target router.
+sudo pwsh ./install.ps1
 ```
 
-Replace `<emergency-mac>` with the MAC reported for the router VM's QEMU
-user-mode NIC. The installer installs Podman, its Compose provider, and
-`iproute2` when needed, then copies the Compose project to `/opt/homerouter`,
-builds the router image, and enables `homerouter-compose.service`. It preserves
-an existing `/opt/homerouter/router/.env`; use `-ForceConfiguration` only to
-replace it with the supplied values. A 9p share from the development host is
-optional and not part of the production installation workflow.
+The YAML file is the source of truth. The installer validates it, resolves
+interface MAC addresses to current Linux interface names, writes the generated
+Compose environment, and applies changed state. Re-running it is safe: unchanged
+settings do not restart the router; changed settings are reconciled by restarting
+the Compose service. It installs the PowerShell-Yaml parser, Podman, its Compose
+provider, and `iproute2` when needed.
 
 Run the optional BusyBox internet test on the router VM:
 
