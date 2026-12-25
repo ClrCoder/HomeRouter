@@ -1,0 +1,16 @@
+[Unit]
+Description=HomeRouter core routing container
+Wants=network.target
+After=network.target
+RequiresMountsFor=__INSTALL_ROOT__/router
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=__INSTALL_ROOT__/router
+ExecStart=/usr/bin/podman compose --env-file .env --file compose.yaml up --detach
+ExecStop=/usr/bin/podman compose --env-file .env --file compose.yaml down
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

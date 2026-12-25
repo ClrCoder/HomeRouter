@@ -1,0 +1,13 @@
+FROM mcr.microsoft.com/powershell:7.5-ubuntu-24.04
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y \
+        curl \
+        iproute2 \
+        iputils-ping \
+        nftables \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY core.ps1 /opt/homerouter/core.ps1
+
+ENTRYPOINT ["pwsh", "-NoLogo", "-NoProfile", "-File", "/opt/homerouter/core.ps1"]

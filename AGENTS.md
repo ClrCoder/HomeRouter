@@ -1,0 +1,69 @@
+# HomeRouter project guidance
+
+## Product and implementation goals
+
+- Build a fast, low-latency Linux home router, primarily targeting Ubuntu 26.04.
+- Keep the feature set intentionally small but configurable.
+- Use PowerShell for project scripts and orchestration.
+- Keep packet forwarding in the Linux kernel; use namespaces and netfilter for routing.
+- Use rootful, daemonless Podman and systemd for service lifecycle and boot.
+- Systemd should boot a Podman Compose project whose main router container
+  establishes the core routing namespace.
+- The core routing namespace is the main router container's own isolated Podman
+  network namespace. Attach its macvlan interfaces directly through Compose;
+  do not create a nested `ip netns` for the core.
+
+## Network architecture
+
+- Use one core routing namespace and additional namespaces connected through
+  macvlan adapters in bridge mode, with or without a physical parent adapter.
+- Do not use veth pairs for these namespace connections.
+- The initial lab has a dummy router VM with an Emergency NIC (internet supplied
+  by QEMU) and a private corp NIC/subnet. Prefer an optional BusyBox client
+  container on the router VM's corp macvlan network to verify routed internet;
+  a second VM is not required if this works.
+- Keep an Emergency network path available for recovery.
+
+## VM test environment
+
+- Reuse the existing `vm-console` repository and its `EFI shell console` session
+  for VM creation and base images:
+  - Repository: `DmitriySft/vm-console`
+  - Session ID: `ad761f15-9227-48d2-af79-715b6a8cce4d`
+  - Current checkout path: `/home/dmi/work/vm-console`
+- Coordinate with that session for the minimal VM state, generic network
+  attachment details, and QEMU snapshot/reset workflow. Do not copy its scripts
+  or utilities into this repository. It is okay to invoke or inspect the scripts
+  directly from `/home/dmi/work/vm-console`; ask the owning session to improve
+  that tooling when a needed capability is missing. Keep HomeRouter installer,
+  router configuration, and connectivity-test work in this repository; the
+  vm-console session owns only console-managed VM tooling and base images.
+- Production installation starts from a clone of this repository on the router
+  VM, where users customize and run the PowerShell installer. Do not make a
+  host-side checkout or 9p mount a production prerequisite.
+- The router test guest should include PowerShell 7 for running HomeRouter
+  scripts. A read-only 9p share of this checkout is an optional development
+  convenience for testing local changes in the VM. Write HomeRouter-specific
+  PowerShell scripts for VM customization and use QEMU snapshots to speed up
+  repeatable tests; the shared source is outside the VM disk snapshots.
+- The router test runner accepts `-NatMac` (default `52:54:00:12:34:56`) and
+  `-NetworkConfig /absolute/path/to/config.json`. Keep HomeRouter's test network
+  config in this repo at `vm/router-network.json`; it adds the isolated corp NIC
+  (`52:54:00:12:34:11`). The optional read-only 9p share is mounted at
+  `/mnt/homerouter` with tag `workspace` and rejects writes.
+- For full QEMU snapshots, launch with `-FullSnapshots`. Before `savevm`, sync
+  and unmount the 9p share, then enter the QEMU monitor with Ctrl+A, C. Restore
+  using the same VM options plus `-FullSnapshots -LoadSnapshot <name>`. The
+  host-side share is outside snapshots.
+- The current router VM base is `/home/dmi/.local/share/vm-console/homerouter-test`.
+  Use its `router-ready` offline checkpoint, which includes PowerShell 7.7.1,
+  Git, curl, and Microsoft's update repository. The older `installed` checkpoint
+  predates those tools. Wait for the vm-console session to hand over the VM
+  before using it, and avoid it while that session is actively changing it.
+  - A macvlan child on Emergency (`10.0.2.16/24`, gateway `10.0.2.2`) reached
+    the QEMU gateway and received an HTTP 301 response from `1.1.1.1`. Two
+    macvlan bridge namespaces on Corp also passed an IP-ping check.
+  - Podman Compose and the core router container have been verified in the VM;
+    the systemd unit is enabled and uses `network.target` so an isolated Corp
+    NIC cannot block boot on `network-online.target`. The optional BusyBox
+    Corp-to-Emergency forwarding test remains to be run.
