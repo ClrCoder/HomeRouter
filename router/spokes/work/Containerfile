@@ -1,0 +1,14 @@
+FROM ubuntu:noble
+
+ENV container=podman
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y systemd systemd-sysv isc-dhcp-server iproute2 \
+    && systemctl disable isc-dhcp-server isc-dhcp-server6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY work-dhcp.service /etc/systemd/system/work-dhcp.service
+RUN systemctl enable work-dhcp.service
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

@@ -5,16 +5,36 @@ interfaces:
     subnet: "10.0.2.0/24"
     address: "10.0.2.100"
     gateway: "10.0.2.2"
-  corp:
+  work:
     macAddress: "00:00:00:00:00:02"
     subnet: "192.168.56.0/24"
     address: "192.168.56.1"
-    testClientAddress: "192.168.56.2"
+    hostAddress: "192.168.56.2"
+    servicesAddress: "192.168.56.3"
+    dhcp:
+      rangeStart: "192.168.56.100"
+      rangeEnd: "192.168.56.200"
+      domain: "home.arpa"
+      dnsServer: "1.1.1.1"
+      reservations: []
+      # Replace [] with entries such as:
+      #   - name: workstation
+      #     macAddress: "02:00:00:00:00:01"
+      #     address: "192.168.56.10"
 
 routing:
   defaultInterface: emergency
   forward:
-    - from: corp
+    - from: work
       to: emergency
   masquerade:
     - emergency
+  portForwards: []
+  # Example, if explicitly needed for the VM lab:
+  #   - from: emergency
+  #     to: work
+  #     protocol: tcp
+  #     port: 22
+  #     destinationAddress: "192.168.56.2"
+  #     destinationPort: 22
+  #     sourceSubnet: "10.0.2.2/32"

@@ -17,18 +17,23 @@
   config or deployment files must be reconciled.
 - Systemd should boot a Podman Compose project whose main router container
   establishes the core routing namespace.
-- The core routing namespace is the main router container's own isolated Podman
-  network namespace. Attach its macvlan interfaces directly through Compose;
-  do not create a nested `ip netns` for the core.
+- The core routing namespace is the core container's own isolated Podman
+  network namespace; do not create a nested `ip netns` for the core.
+- Keep core routing files in `router/core/` and each spoke's files in its
+  own directory under `router/spokes/`.
 
 ## Network architecture
 
 - Use one core routing namespace and additional namespaces connected through
   macvlan adapters in bridge mode, with or without a physical parent adapter.
+- Move the physical Emergency and work NICs into the core namespace. Attach the core,
+  work-services container and host via bridge-mode macvlan interfaces; configure
+  the host's static address and default route through core with systemd-networkd.
+  Run systemd in work services. Do not configure Emergency internet on the host.
 - Do not use veth pairs for these namespace connections.
 - The initial lab has a dummy router VM with an Emergency NIC (internet supplied
-  by QEMU) and a private corp NIC/subnet. Prefer an optional BusyBox client
-  container on the router VM's corp macvlan network to verify routed internet;
+  by QEMU) and a private work NIC/subnet. Prefer an optional BusyBox client
+  container on the router VM's work macvlan network to verify routed internet;
   a second VM is not required if this works.
 - Keep an Emergency network path available for recovery.
 
@@ -57,7 +62,7 @@
   repeatable tests; the shared source is outside the VM disk snapshots.
 - The router test runner accepts `-NatMac` (default `52:54:00:12:34:56`) and
   `-NetworkConfig /absolute/path/to/config.json`. Keep HomeRouter's test network
-  config in this repo at `vm/router-network.json`; it adds the isolated corp NIC
+  config in this repo at `vm/router-network.json`; it adds the isolated work NIC
   (`52:54:00:12:34:11`). This JSON is only VM harness configuration; router
   settings remain in the single HomeRouter YAML. The optional read-only 9p
   share is mounted at `/mnt/homerouter` with tag `workspace` and rejects writes.
@@ -72,8 +77,8 @@
   before using it, and avoid it while that session is actively changing it.
   - A macvlan child on Emergency (`10.0.2.16/24`, gateway `10.0.2.2`) reached
     the QEMU gateway and received an HTTP 301 response from `1.1.1.1`. Two
-    macvlan bridge namespaces on Corp also passed an IP-ping check.
+    macvlan bridge namespaces on the work network also passed an IP-ping check.
   - Podman Compose and the core router container have been verified in the VM;
-    the systemd unit is enabled and uses `network.target` so an isolated Corp
-    NIC cannot block boot on `network-online.target`. The optional BusyBox
-    Corp-to-Emergency forwarding test remains to be run.
+    the systemd unit is enabled and uses `network.target` so an isolated work
+    NIC cannot block boot on `network-online.target`. A BusyBox client obtained
+    a DHCP lease and reached the internet through the core.

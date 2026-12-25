@@ -1,0 +1,13 @@
+[Unit]
+Description=Work network DHCP server
+After=local-fs.target
+
+[Service]
+ExecStartPre=/bin/sh -c 'until ip -4 address show dev work 2>/dev/null | grep -q "inet "; do sleep 1; done'
+ExecStartPre=/usr/bin/touch /var/lib/dhcp/dhcpd.leases
+ExecStart=/usr/sbin/dhcpd -4 -f -cf /etc/dhcp/dhcpd.conf -lf /var/lib/dhcp/dhcpd.leases work
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

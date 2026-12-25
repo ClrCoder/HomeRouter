@@ -84,6 +84,14 @@ function Test-IPv4SubnetsOverlap {
         (Test-IPv4AddressInSubnet $secondNetwork $FirstSubnet)
 }
 
+function ConvertTo-IPv4Number {
+    param([Parameter(Mandatory)][string]$Address)
+
+    $bytes = [System.Net.IPAddress]::Parse($Address).GetAddressBytes()
+    return ([long]$bytes[0] * 16777216) + ([long]$bytes[1] * 65536) +
+        ([long]$bytes[2] * 256) + [long]$bytes[3]
+}
+
 function Get-RequiredValue {
     param(
         [Parameter(Mandatory)]
@@ -188,9 +196,9 @@ if ($configuredInterfaces -isnot [System.Collections.IDictionary] -or
     throw "'interfaces' and 'routing' must be YAML mappings."
 }
 
-$networkNames = @('emergency', 'corp')
+$networkNames = @('emergency', 'work')
 Assert-AllowedKeys $configuredInterfaces $networkNames 'interfaces'
-Assert-AllowedKeys $routing @('defaultInterface', 'forward', 'masquerade') 'routing'
+Assert-AllowedKeys $routing @('defaultInterface', 'forward', 'masquerade', 'portForwards') 'routing'
 $networks = [ordered]@{}
 foreach ($networkName in $networkNames) {
     $network = Get-RequiredValue $configuredInterfaces $networkName "interfaces.$networkName"
@@ -201,7 +209,7 @@ foreach ($networkName in $networkNames) {
         @('macAddress', 'subnet', 'address', 'gateway')
     }
     else {
-        @('macAddress', 'subnet', 'address', 'testClientAddress')
+        @('macAddress', 'subnet', 'address', 'hostAddress', 'servicesAddress', 'dhcp')
     }
     Assert-AllowedKeys $network $allowedNetworkKeys "interfaces.$networkName"
 
@@ -234,24 +242,92 @@ foreach ($networkName in $networkNames) {
     }
 }
 
-if ($networks.emergency.macAddress -eq $networks.corp.macAddress) {
-    throw 'Emergency and corp must use different MAC addresses.'
+if ($networks.emergency.macAddress -eq $networks.work.macAddress) {
+    throw 'Emergency and work must use different MAC addresses.'
 }
-if ($networks.emergency.address -eq $networks.corp.address) {
-    throw 'Emergency and corp must use different router addresses.'
+if ($networks.emergency.address -eq $networks.work.address) {
+    throw 'Emergency and work must use different router addresses.'
 }
-if (Test-IPv4SubnetsOverlap $networks.emergency.subnet $networks.corp.subnet) {
-    throw 'Emergency and corp subnets must not overlap.'
+if (Test-IPv4SubnetsOverlap $networks.emergency.subnet $networks.work.subnet) {
+    throw 'Emergency and work subnets must not overlap.'
 }
 if ([string]::IsNullOrWhiteSpace($networks.emergency.gateway)) {
     throw "Configuration value 'interfaces.emergency.gateway' is required."
 }
 
-$testClientAddress = [string](Get-RequiredValue $configuredInterfaces.corp 'testClientAddress' 'interfaces.corp.testClientAddress')
-Assert-IPv4Address -Address $testClientAddress -Name 'interfaces.corp.testClientAddress'
-if (-not (Test-IPv4AddressInSubnet $testClientAddress $networks.corp.subnet) -or
-    $testClientAddress -eq $networks.corp.address) {
-    throw "Corp test client address '$testClientAddress' must be distinct and belong to subnet '$($networks.corp.subnet)'."
+$workConfig = $configuredInterfaces.work
+$prefixLength = [int]$networks.work.subnet.Split('/')[1]
+if ($prefixLength -lt 1 -or $prefixLength -gt 30) {
+    throw 'The WORK subnet prefix must be between 1 and 30.'
+}
+$networkNumber = ConvertTo-IPv4Number $networks.work.subnet.Split('/')[0]
+$broadcastNumber = $networkNumber + [long][Math]::Pow(2, 32 - $prefixLength) - 1
+$hostAddress = [string](Get-RequiredValue $workConfig 'hostAddress' 'interfaces.work.hostAddress')
+$servicesAddress = [string](Get-RequiredValue $workConfig 'servicesAddress' 'interfaces.work.servicesAddress')
+$dhcp = Get-RequiredValue $workConfig 'dhcp' 'interfaces.work.dhcp'
+if ($dhcp -isnot [System.Collections.IDictionary]) {
+    throw 'interfaces.work.dhcp must be a YAML mapping.'
+}
+Assert-AllowedKeys $dhcp @('rangeStart', 'rangeEnd', 'domain', 'dnsServer', 'reservations') 'interfaces.work.dhcp'
+$rangeStart = [string](Get-RequiredValue $dhcp 'rangeStart' 'interfaces.work.dhcp.rangeStart')
+$rangeEnd = [string](Get-RequiredValue $dhcp 'rangeEnd' 'interfaces.work.dhcp.rangeEnd')
+$dnsServer = [string](Get-RequiredValue $dhcp 'dnsServer' 'interfaces.work.dhcp.dnsServer')
+$domain = [string](Get-RequiredValue $dhcp 'domain' 'interfaces.work.dhcp.domain')
+Assert-IPv4Address $dnsServer 'interfaces.work.dhcp.dnsServer'
+if ($domain.Length -gt 253 -or $domain -notmatch '^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$') {
+    throw 'interfaces.work.dhcp.domain must be a DNS domain name.'
+}
+$workAddresses = @($networks.work.address, $hostAddress, $servicesAddress, $rangeStart, $rangeEnd)
+foreach ($address in $workAddresses) {
+    Assert-IPv4Address $address 'WORK address'
+    $number = ConvertTo-IPv4Number $address
+    if ($number -le $networkNumber -or $number -ge $broadcastNumber) {
+        throw "WORK address '$address' must be a usable address in '$($networks.work.subnet)'."
+    }
+}
+if (@($networks.work.address, $hostAddress, $servicesAddress | Select-Object -Unique).Count -ne 3) {
+    throw 'The WORK router, host and services addresses must be distinct.'
+}
+$startNumber = ConvertTo-IPv4Number $rangeStart
+$endNumber = ConvertTo-IPv4Number $rangeEnd
+if ($startNumber -gt $endNumber) {
+    throw 'The DHCP range start must not exceed its end.'
+}
+foreach ($address in @($networks.work.address, $hostAddress, $servicesAddress)) {
+    $number = ConvertTo-IPv4Number $address
+    if ($number -ge $startNumber -and $number -le $endNumber) {
+        throw "Static WORK address '$address' overlaps the DHCP range."
+    }
+}
+$reservations = @()
+$reservedAddresses = @()
+$reservedMacs = @()
+if ($dhcp.Contains('reservations')) {
+    foreach ($reservation in @($dhcp.reservations)) {
+        if ($reservation -isnot [System.Collections.IDictionary]) {
+            throw 'Each DHCP reservation must be a mapping.'
+        }
+        Assert-AllowedKeys $reservation @('name', 'macAddress', 'address') 'interfaces.work.dhcp.reservations'
+        $name = [string](Get-RequiredValue $reservation 'name' 'reservation.name')
+        $mac = [string](Get-RequiredValue $reservation 'macAddress' 'reservation.macAddress')
+        $address = [string](Get-RequiredValue $reservation 'address' 'reservation.address')
+        if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*$' -or
+            $mac -notmatch '^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$') {
+            throw "Invalid DHCP reservation name or MAC address: '$name'."
+        }
+        Assert-IPv4Address $address 'reservation.address'
+        $number = ConvertTo-IPv4Number $address
+        if ($number -le $networkNumber -or $number -ge $broadcastNumber -or
+            ($number -ge $startNumber -and $number -le $endNumber) -or
+            $address -in @($networks.work.address, $hostAddress, $servicesAddress) -or
+            $address -in $reservedAddresses -or $mac -in $reservedMacs -or
+            $name -in @($reservations.name)) {
+            throw "DHCP reservation '$name' has a duplicate, unavailable, or out-of-subnet address or MAC."
+        }
+        $reservedAddresses += $address
+        $reservedMacs += $mac
+        $reservations += [PSCustomObject]@{ name = $name; macAddress = $mac; address = $address }
+    }
 }
 
 $defaultInterface = [string](Get-RequiredValue $routing 'defaultInterface' 'routing.defaultInterface')
@@ -294,6 +370,56 @@ if ($routing.Contains('masquerade')) {
     }
 }
 
+$portForwards = @()
+$portForwardKeys = @()
+if ($routing.Contains('portForwards')) {
+    foreach ($rule in @($routing.portForwards)) {
+        if ($rule -isnot [System.Collections.IDictionary]) {
+            throw 'Each routing.portForwards entry must be a YAML mapping.'
+        }
+        Assert-AllowedKeys $rule @('from', 'to', 'protocol', 'port', 'destinationAddress', 'destinationPort', 'sourceSubnet') 'routing.portForwards'
+        $from = [string](Get-RequiredValue $rule 'from' 'routing.portForwards.from')
+        $to = [string](Get-RequiredValue $rule 'to' 'routing.portForwards.to')
+        $protocol = [string](Get-RequiredValue $rule 'protocol' 'routing.portForwards.protocol')
+        $portText = [string](Get-RequiredValue $rule 'port' 'routing.portForwards.port')
+        $destinationPortText = [string](Get-RequiredValue $rule 'destinationPort' 'routing.portForwards.destinationPort')
+        $destinationAddress = [string](Get-RequiredValue $rule 'destinationAddress' 'routing.portForwards.destinationAddress')
+        $sourceSubnet = if ($rule.Contains('sourceSubnet')) {
+            [string](Get-RequiredValue $rule 'sourceSubnet' 'routing.portForwards.sourceSubnet')
+        } else {
+            '0.0.0.0/0'
+        }
+        if ($from -notin $networkNames -or $to -notin $networkNames -or $from -eq $to) {
+            throw 'Port forwards must name two different configured interfaces.'
+        }
+        if ($protocol -cnotin @('tcp', 'udp')) {
+            throw 'Port forward protocol must be tcp or udp.'
+        }
+        foreach ($value in @($portText, $destinationPortText)) {
+            if ($value -notmatch '^[0-9]{1,5}$' -or [int]$value -lt 1 -or [int]$value -gt 65535) {
+                throw 'Port forward ports must be integers between 1 and 65535.'
+            }
+        }
+        Assert-IPv4Address $destinationAddress 'routing.portForwards.destinationAddress'
+        Assert-IPv4Subnet $sourceSubnet 'routing.portForwards.sourceSubnet'
+        $destinationPrefix = [int]$networks[$to].subnet.Split('/')[1]
+        $destinationNetwork = ConvertTo-IPv4Number $networks[$to].subnet.Split('/')[0]
+        $destinationBroadcast = $destinationNetwork + [long][Math]::Pow(2, 32 - $destinationPrefix) - 1
+        $destinationNumber = ConvertTo-IPv4Number $destinationAddress
+        if ($destinationNumber -le $destinationNetwork -or $destinationNumber -ge $destinationBroadcast -or
+            $destinationAddress -eq $networks[$to].address) {
+            throw "Port forward destination '$destinationAddress' must be a usable non-router address on '$to'."
+        }
+        $key = '{0}:{1}:{2}' -f $from, $protocol, [int]$portText
+        if ($key -in $portForwardKeys) {
+            throw "Duplicate port forward '$key'."
+        }
+        $portForwardKeys += $key
+        $portForwards += '{0}:{1}:{2}:{3}:{4}:{5}:{6}' -f $from, $to, $protocol,
+            [int]$portText, $destinationAddress, [int]$destinationPortText, $sourceSubnet
+    }
+}
+
 if (-not (Get-Command apt-get -ErrorAction SilentlyContinue)) {
     throw 'Required command apt-get is not installed.'
 }
@@ -308,13 +434,27 @@ if (-not (Get-Command podman-compose -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command ip -ErrorAction SilentlyContinue)) {
     $missingPackages += 'iproute2'
 }
+if (-not (Get-Command ping -ErrorAction SilentlyContinue)) {
+    $missingPackages += 'iputils-ping'
+}
 if ($missingPackages.Count -gt 0) {
     & apt-get update
     & apt-get install --yes $missingPackages
 }
 
 & podman compose version | Out-Null
+$networkdState = (& systemctl is-active systemd-networkd.service 2>&1)
+if ($networkdState -ne 'active') {
+    throw 'systemd-networkd must be active to configure the host WORK interface.'
+}
 $links = (& ip -j link show) | ConvertFrom-Json
+$runningContainers = & podman ps --format '{{.Names}}'
+foreach ($containerName in @('homerouter-core', 'homerouter-gateway')) {
+    if ($runningContainers -contains $containerName) {
+        $coreLinks = (& podman exec $containerName ip -j link show) | ConvertFrom-Json
+        $links = @($links) + @($coreLinks)
+    }
+}
 $parentInterfaces = @{}
 foreach ($networkName in $networkNames) {
     $macAddress = $networks[$networkName].macAddress
@@ -327,8 +467,8 @@ foreach ($networkName in $networkNames) {
     }
     $parentInterfaces[$networkName] = $matches[0].ifname
 }
-if ($parentInterfaces.emergency -eq $parentInterfaces.corp) {
-    throw 'Emergency and corp MAC addresses must identify different interfaces.'
+if ($parentInterfaces.emergency -eq $parentInterfaces.work) {
+    throw 'Emergency and work MAC addresses must identify different interfaces.'
 }
 
 $projectRoot = $PSScriptRoot
@@ -338,17 +478,8 @@ $installRouter = Join-Path $installRoot 'router'
 $envFile = Join-Path $installRouter '.env'
 $serviceSource = Join-Path $sourceRouter 'homerouter-compose.service'
 $serviceDestination = '/etc/systemd/system/homerouter-compose.service'
-$composeFile = Join-Path $installRouter 'compose.yaml'
-$restartRequired = -not (Test-Path -LiteralPath $serviceDestination -PathType Leaf)
-
-New-Item -ItemType Directory -Path $installRouter -Force | Out-Null
-foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRouter -File -Recurse) {
-    $relativePath = [System.IO.Path]::GetRelativePath($sourceRouter, $sourceFile.FullName)
-    $destination = Join-Path $installRouter $relativePath
-    if (Copy-FileIfChanged -Source $sourceFile.FullName -Destination $destination) {
-        $restartRequired = $true
-    }
-}
+$networkdDestination = '/etc/systemd/network/10-homerouter-work-host.network'
+$dhcpDestination = Join-Path $installRouter 'dhcpd.conf'
 
 $forwardRuleValue = $forwardRules -join ','
 $masqueradeValue = $masqueradeInterfaces -join ','
@@ -357,44 +488,151 @@ $envContent = @(
     "EMERGENCY_SUBNET=$($networks.emergency.subnet)"
     "EMERGENCY_GATEWAY=$($networks.emergency.gateway)"
     "EMERGENCY_ROUTER_ADDRESS=$($networks.emergency.address)"
-    "CORP_PARENT=$($parentInterfaces.corp)"
-    "CORP_SUBNET=$($networks.corp.subnet)"
-    "CORP_ROUTER_ADDRESS=$($networks.corp.address)"
-    "CORP_TEST_ADDRESS=$testClientAddress"
+    "EMERGENCY_PREFIX=$($networks.emergency.subnet.Split('/')[1])"
+    "WORK_PARENT=$($parentInterfaces.work)"
+    "WORK_SUBNET=$($networks.work.subnet)"
+    "WORK_ROUTER_ADDRESS=$($networks.work.address)"
+    "WORK_PREFIX=$prefixLength"
+    "WORK_SERVICES_ADDRESS=$servicesAddress"
+    "WORK_HOST_ADDRESS=$hostAddress"
     "ROUTER_DEFAULT_INTERFACE=$defaultInterface"
     "ROUTER_DEFAULT_GATEWAY=$($networks[$defaultInterface].gateway)"
     "ROUTER_FORWARD_RULES=$forwardRuleValue"
     "ROUTER_MASQUERADE_INTERFACES=$masqueradeValue"
+    "ROUTER_PORT_FORWARDS=$($portForwards -join ',')"
 ) -join "`n"
 $envContent += "`n"
-if (-not (Test-Path -LiteralPath $envFile -PathType Leaf) -or
-    (Get-Content -LiteralPath $envFile -Raw) -cne $envContent) {
-    [System.IO.File]::WriteAllText($envFile, $envContent, [System.Text.UTF8Encoding]::new($false))
-    $restartRequired = $true
-}
-
 $serviceContent = (Get-Content -LiteralPath $serviceSource -Raw).Replace('__INSTALL_ROOT__', $installRoot)
-if (-not (Test-Path -LiteralPath $serviceDestination -PathType Leaf) -or
-    (Get-Content -LiteralPath $serviceDestination -Raw) -cne $serviceContent) {
-    [System.IO.File]::WriteAllText(
-        $serviceDestination,
-        $serviceContent,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-    $restartRequired = $true
+$networkdContent = @"
+[Match]
+Name=hr-work-host
+
+[Network]
+Address=$hostAddress/$prefixLength
+DHCP=no
+LinkLocalAddressing=no
+DNS=$dnsServer
+Domains=$domain
+
+[Route]
+Destination=0.0.0.0/0
+Gateway=$($networks.work.address)
+"@ + "`n"
+$emergencyNetworkdDestination = '/etc/systemd/network/00-homerouter-emergency.network'
+$emergencyNetworkdContent = @"
+[Match]
+MACAddress=$($networks.emergency.macAddress)
+
+[Link]
+Unmanaged=yes
+"@ + "`n"
+$workParentNetworkdDestination = '/etc/systemd/network/00-homerouter-work-parent.network'
+$workParentNetworkdContent = @"
+[Match]
+MACAddress=$($networks.work.macAddress)
+
+[Link]
+Unmanaged=yes
+"@ + "`n"
+$maskNumber = [long]([Math]::Pow(2, 32) - [Math]::Pow(2, 32 - $prefixLength))
+$mask = '{0}.{1}.{2}.{3}' -f (($maskNumber -shr 24) -band 255), (($maskNumber -shr 16) -band 255), (($maskNumber -shr 8) -band 255), ($maskNumber -band 255)
+$subnetAddress = $networks.work.subnet.Split('/')[0]
+$dhcpLines = @(
+    "option domain-name `"$domain`";"
+    "option domain-name-servers $dnsServer;"
+    'default-lease-time 600;'
+    'max-lease-time 7200;'
+    'ddns-update-style none;'
+    'authoritative;'
+    "subnet $subnetAddress netmask $mask {"
+    "  option routers $($networks.work.address);"
+    "  range dynamic-bootp $rangeStart $rangeEnd;"
+    '}'
+)
+foreach ($reservation in $reservations) {
+    $dhcpLines += "host $($reservation.name) { hardware ethernet $($reservation.macAddress); fixed-address $($reservation.address); }"
+}
+$dhcpContent = ($dhcpLines -join "`n") + "`n"
+
+$generatedFiles = [ordered]@{
+    $envFile = $envContent
+    $serviceDestination = $serviceContent
+    $networkdDestination = $networkdContent
+    $emergencyNetworkdDestination = $emergencyNetworkdContent
+    $workParentNetworkdDestination = $workParentNetworkdContent
+    $dhcpDestination = $dhcpContent
+}
+$restartRequired = $false
+foreach ($path in $generatedFiles.Keys) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+        (Get-Content -LiteralPath $path -Raw) -cne $generatedFiles[$path]) {
+        $restartRequired = $true
+    }
+}
+foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRouter -File -Recurse) {
+    $relativePath = [System.IO.Path]::GetRelativePath($sourceRouter, $sourceFile.FullName)
+    $destination = Join-Path $installRouter $relativePath
+    if (-not (Test-Path -LiteralPath $destination -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash) {
+        $restartRequired = $true
+    }
+}
+$buildEnvFile = [System.IO.Path]::GetTempFileName()
+try {
+    [System.IO.File]::WriteAllText($buildEnvFile, $envContent, [System.Text.UTF8Encoding]::new($false))
+    & podman compose --env-file $buildEnvFile --file (Join-Path $sourceRouter 'compose.yaml') build
+}
+finally {
+    Remove-Item -LiteralPath $buildEnvFile -Force
+}
+$serviceState = (& systemctl show --property=ActiveState --value homerouter-compose.service).Trim()
+if ($serviceState -eq 'active' -and $restartRequired) {
+    & systemctl stop homerouter-compose.service
+}
+$legacyNetworkd = '/etc/systemd/network/10-homerouter-lan-host.network'
+if ((Test-Path -LiteralPath $legacyNetworkd -PathType Leaf) -and
+    (Test-Path -LiteralPath $envFile -PathType Leaf)) {
+    $previousSettings = @{}
+    foreach ($line in Get-Content -LiteralPath $envFile) {
+        if ($line -match '^([A-Z_]+)=(.*)$') {
+            $previousSettings[$Matches[1]] = $Matches[2]
+        }
+    }
+    if ($previousSettings.LAN_HOST_ADDRESS -and $previousSettings.LAN_PREFIX) {
+        $legacyContent = @"
+[Match]
+Name=hr-lan-host
+
+[Network]
+Address=$($previousSettings.LAN_HOST_ADDRESS)/$($previousSettings.LAN_PREFIX)
+DHCP=no
+LinkLocalAddressing=no
+"@ + "`n"
+        if ((Get-Content -LiteralPath $legacyNetworkd -Raw) -ceq $legacyContent) {
+            Remove-Item -LiteralPath $legacyNetworkd
+        }
+        else {
+            Write-Warning "Preserving modified legacy networkd file '$legacyNetworkd'."
+        }
+    }
+}
+New-Item -ItemType Directory -Path $installRouter, (Join-Path $installRouter 'leases') -Force | Out-Null
+foreach ($sourceFile in Get-ChildItem -LiteralPath $sourceRouter -File -Recurse) {
+    $relativePath = [System.IO.Path]::GetRelativePath($sourceRouter, $sourceFile.FullName)
+    Copy-FileIfChanged -Source $sourceFile.FullName -Destination (Join-Path $installRouter $relativePath) | Out-Null
+}
+foreach ($path in $generatedFiles.Keys) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+        (Get-Content -LiteralPath $path -Raw) -cne $generatedFiles[$path]) {
+        [System.IO.File]::WriteAllText($path, $generatedFiles[$path], [System.Text.UTF8Encoding]::new($false))
+    }
 }
 
 $testScriptSource = Join-Path $projectRoot 'test-internet.ps1'
 $testScriptDestination = Join-Path $installRoot 'test-internet.ps1'
 Copy-FileIfChanged -Source $testScriptSource -Destination $testScriptDestination | Out-Null
 
-& podman compose --env-file $envFile --file $composeFile build
 & systemctl daemon-reload
 & systemctl enable homerouter-compose.service
-$serviceState = (& systemctl show --property=ActiveState --value homerouter-compose.service).Trim()
-if ($serviceState -eq 'active' -and $restartRequired) {
-    & systemctl restart homerouter-compose.service
-}
-else {
-    & systemctl start homerouter-compose.service
-}
+& systemctl start homerouter-compose.service
