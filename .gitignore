@@ -1,2 +1,5 @@
 router/.env
 router-config.yaml
+
+# Render output: each out/<topology>/ folder is its own git repository.
+**/out/
